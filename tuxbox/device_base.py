@@ -17,7 +17,7 @@ from typing import Optional, Dict, Set, List, Tuple
 
 from evdev import UInput, ecodes as e
 from .config_loader import (
-    load_profiles, load_device_config, BUTTON_CODES, parse_action, set_ctrl_key,
+    Profile, load_profiles, load_device_config, BUTTON_CODES, parse_action, set_ctrl_key,
     DEFAULT_CTRL_KEY
 )
 from .window_monitor import WindowMonitor, DEFAULT_POLL_INTERVAL
@@ -55,6 +55,8 @@ HOLDABLE_BUTTONS = {
     'scroll_click', 'knob_click', 'dial_click',
     'tour'
 }
+
+CapabilityKey = frozenset[tuple[int, frozenset[int]]]
 
 
 class GracefulKiller:
@@ -103,15 +105,18 @@ class TuxBoxBase(ABC):
         self.pidfile = pidfile or os.getenv('pidfile') or default_pidfile
         self.config_path = config_path
         self.controller: Optional[UInput] = None
+        self._input_devices: Dict[CapabilityKey, UInput] = {}
         self.device_name = "TourBox"
         self.killer = GracefulKiller()
         self.button_count = 0
         self.mapping: Optional[Dict] = None
-        self.capabilities: Optional[Dict] = None
-        self.profiles: List = []
+        self.profiles: List[Profile] = []
         self.current_profile = None
         self.window_monitor: Optional[WindowMonitor] = None
         self.use_profiles = False
+
+        self._pressed_buttons: Set[str] = set()
+        self._suppressed_buttons: Set[str] = set()
 
         # Modifier state tracking
         self.modifier_buttons: Set[str] = set()        # Set of button names that are modifiers
@@ -143,10 +148,10 @@ class TuxBoxBase(ABC):
         # Load device config for modifier_delay and ctrl_key settings
         device_config = load_device_config(config_path)
         # Must be set before profiles are parsed into key events
-        ctrl_key = device_config.get('ctrl_key', DEFAULT_CTRL_KEY)
-        set_ctrl_key(ctrl_key)
-        if ctrl_key != DEFAULT_CTRL_KEY:
-            logger.info(f"Ctrl in mappings is sent as: {ctrl_key}")
+        self._ctrl_key = device_config.get('ctrl_key', DEFAULT_CTRL_KEY)
+        set_ctrl_key(self._ctrl_key)
+        if self._ctrl_key != DEFAULT_CTRL_KEY:
+            logger.info(f"Ctrl in mappings is sent as: {self._ctrl_key}")
         # Global modifier delay in milliseconds - time between modifier keys and main keys
         # Default 0 (disabled). Set to 20-50 if apps don't recognize key combos.
         # Per-profile values override this when set.
@@ -367,6 +372,17 @@ class TuxBoxBase(ABC):
 
         if control_info:
             control_name, is_press = control_info
+
+            if control_name in self._suppressed_buttons:
+                if not is_press:
+                    self._suppressed_buttons.remove(control_name)
+                return
+
+            if control_name in HOLDABLE_BUTTONS:
+                if is_press:
+                    self._pressed_buttons.add(control_name)
+                else:
+                    self._pressed_buttons.discard(control_name)
 
             # Skip rotary controls - they can't have double-click
             is_rotary = control_name in ('scroll_up', 'scroll_down', 'knob_cw', 'knob_ccw', 'dial_cw', 'dial_ccw')
@@ -831,32 +847,45 @@ class TuxBoxBase(ABC):
             else:
                 logger.warning(f"Unknown button code: {data_bytes.hex()}")
 
-    def switch_profile(self, profile):
-        """Switch to a different profile
-
-        Updates the active mapping and recreates the virtual input device
-        with the new capabilities if needed.
-
-        Args:
-            profile: Profile object to switch to
-        """
+    def switch_profile(self, profile: Profile):
+        """Switch mappings and route input to the profile's prepared device."""
         if profile == self.current_profile:
             return
 
+        controller = self._input_devices[self._capability_key(profile)]
+        self._reset_input_state()
+        self._activate_input_device(controller, profile)
+        self._apply_profile(profile)
+
+        print(f"\nSwitched to profile: {profile.name}")
+        logger.info(f"Switched to profile: {profile.name}")
+        if self.modifier_buttons:
+            logger.info(f"  Modifiers active: {', '.join(self.modifier_buttons)}")
+
+    def _activate_input_device(self, controller: UInput, profile: Profile):
+        """Route new input to the selected device while keeping both registered."""
+        if self.controller is controller:
+            return
+
+        if self.controller is not None:
+            previous_device = self.controller.device
+            logger.info(
+                "Virtual input device deactivated for profile '%s' (%s)",
+                self.current_profile.name,
+                previous_device.path if previous_device is not None else "path unavailable",
+            )
+
+        self.controller = controller
+        logger.info(
+            "Virtual input device activated for profile '%s' (%s)",
+            profile.name,
+            controller.device.path if controller.device is not None else "path unavailable",
+        )
+
+    def _apply_profile(self, profile: Profile):
         self.current_profile = profile
         self.mapping = profile.mapping
-
-        # Load modifier configuration
         self.modifier_buttons = profile.modifier_buttons
-        self.active_modifiers.clear()  # Clear modifier state when switching
-        self.base_action_active.clear()  # Clear base action state
-        self.combo_used.clear()  # Clear combo usage tracking
-        self.active_button_events.clear()  # Clear last-wins button tracking
-        self.active_combo_events.clear()  # Clear active combo tracking
-        self._on_release_pending.clear()  # Clear on-release pending state
-        self._on_release_combo_pending.clear()  # Clear on-release combo pending state
-        self._on_release_modifier_pending.clear()  # Clear on-release modifier pending state
-        self._cancel_double_click_timers()  # Cancel any pending double-click timers
 
         # Convert modifier mappings from action strings to events
         self.modifier_mappings = {}
@@ -892,31 +921,6 @@ class TuxBoxBase(ABC):
         else:
             self.modifier_delay = self._global_modifier_delay
 
-        # Print profile switch to console
-        print(f"\nSwitched to profile: {profile.name}")
-        logger.info(f"Switched to profile: {profile.name}")
-        if self.modifier_buttons:
-            logger.info(f"  Modifiers active: {', '.join(self.modifier_buttons)}")
-
-        # Check if capabilities changed
-        if profile.capabilities != self.capabilities:
-            logger.info("Profile has different capabilities - recreating virtual input device")
-            self.capabilities = profile.capabilities
-
-            # Close old controller if exists
-            if self.controller:
-                self.controller.close()
-
-            # Create new controller with updated capabilities
-            self.controller = UInput(
-                self.capabilities,
-                name=self.device_name,
-                vendor=0xC251,
-                product=0x2005
-            )
-            dev_path = self.controller.device.path if self.controller.device else "unknown"
-            logger.debug(f"Virtual input device recreated: {dev_path}")
-
     def reload_config_mappings(self):
         """Reload configuration from file and update mappings
 
@@ -932,83 +936,33 @@ class TuxBoxBase(ABC):
 
             # Reload device config first: ctrl_key affects how profiles parse
             device_config = load_device_config(self.config_path)
-            set_ctrl_key(device_config.get('ctrl_key', DEFAULT_CTRL_KEY))
+            ctrl_key = device_config.get('ctrl_key', DEFAULT_CTRL_KEY)
+            set_ctrl_key(ctrl_key)
 
             # Reload profiles from config
             new_profiles = load_profiles(self.config_path)
 
             if not new_profiles:
+                set_ctrl_key(self._ctrl_key)
                 logger.error("Failed to reload config - no profiles found")
                 print("Failed to reload: No profiles found in config")
                 return
 
-            self.profiles = new_profiles
-            logger.info(f"Reloaded {len(self.profiles)} profiles")
-
-            # Reload global modifier_delay from device config
-            self._global_modifier_delay = device_config.get('modifier_delay', 0)
-
             # Find the current profile in the new profiles
-            new_current_profile = next((p for p in self.profiles if p.name == current_profile_name), None)
+            new_current_profile = next((p for p in new_profiles if p.name == current_profile_name), None)
 
             if not new_current_profile:
                 # Current profile no longer exists, fall back to default or first profile
                 logger.warning(f"Profile '{current_profile_name}' not found after reload")
-                new_current_profile = next((p for p in self.profiles if p.name == 'default'), self.profiles[0])
+                new_current_profile = next((p for p in new_profiles if p.name == 'default'), new_profiles[0])
                 print(f"Profile '{current_profile_name}' not found, using '{new_current_profile.name}'")
 
-            # Update current profile and mapping
-            self.current_profile = new_current_profile
-            self.mapping = new_current_profile.mapping
-
-            # Reload modifier configuration
-            self.modifier_buttons = new_current_profile.modifier_buttons
-            self.active_modifiers.clear()  # Clear modifier state on reload
-
-            # Convert modifier mappings from action strings to events
-            self.modifier_mappings = {}
-            for (modifier, control), action_str in new_current_profile.modifier_mappings.items():
-                events = parse_action(action_str)
-                # For rotary controls, add press+release cycle
-                if control in ('scroll_up', 'scroll_down', 'knob_cw', 'knob_ccw', 'dial_cw', 'dial_ccw'):
-                    release_events = []
-                    for event_type, event_code, value in events:
-                        if event_type == e.EV_KEY:
-                            release_events.append((event_type, event_code, 0))
-                    self.modifier_mappings[(modifier, control)] = events + release_events
-                else:
-                    self.modifier_mappings[(modifier, control)] = events
-
-            # Convert base actions from action strings to events
-            self.modifier_base_actions = {}
-            for modifier, action_str in new_current_profile.modifier_base_actions.items():
-                self.modifier_base_actions[modifier] = parse_action(action_str)
-
-            # Resolve per-profile modifier_delay (profile value > global > 0)
-            if new_current_profile.modifier_delay is not None:
-                self.modifier_delay = new_current_profile.modifier_delay
-                logger.info(f"Per-profile modifier_delay: {self.modifier_delay}ms")
-            else:
-                self.modifier_delay = self._global_modifier_delay
-
-            # Check if capabilities changed
-            if new_current_profile.capabilities != self.capabilities:
-                logger.info("Capabilities changed - recreating virtual input device")
-                self.capabilities = new_current_profile.capabilities
-
-                # Close old controller
-                if self.controller:
-                    self.controller.close()
-
-                # Create new controller with updated capabilities
-                self.controller = UInput(
-                    self.capabilities,
-                    name=self.device_name,
-                    vendor=0xC251,
-                    product=0x2005
-                )
-                dev_path = self.controller.device.path if self.controller.device else "unknown"
-                logger.debug(f"Virtual input device recreated: {dev_path}")
+            self._configure_input_devices(new_profiles, new_current_profile)
+            self.profiles = new_profiles
+            self._ctrl_key = ctrl_key
+            self._global_modifier_delay = device_config.get('modifier_delay', 0)
+            self._apply_profile(new_current_profile)
+            logger.info(f"Reloaded {len(self.profiles)} profiles")
 
             print(f"Configuration reloaded successfully - using profile: {self.current_profile.name}")
             if self.modifier_buttons:
@@ -1016,6 +970,7 @@ class TuxBoxBase(ABC):
             logger.info(f"Configuration reload complete - active profile: {self.current_profile.name}")
 
         except Exception as ex:
+            set_ctrl_key(self._ctrl_key)
             logger.error(f"Error reloading config: {ex}", exc_info=True)
             print(f"Error reloading config: {ex}")
 
@@ -1054,34 +1009,112 @@ class TuxBoxBase(ABC):
         if self.current_profile != old_profile:
             await self.send_haptic_config()
 
-    def clear_modifier_state(self):
-        """Clear all modifier state - call on disconnect to prevent stuck keys"""
+    def _reset_input_state(self):
+        """Release virtual keys and cancel actions in progress on the active profile."""
+        try:
+            self._release_virtual_keys()
+        finally:
+            # A release from the old profile must not trigger an action in the new one.
+            self._suppressed_buttons.update(self._pressed_buttons)
+            self._pressed_buttons.clear()
+            self._clear_button_actions()
+
+    def _release_virtual_keys(self):
+        if self.controller is None:
+            return
+
+        # Query the kernel so this also covers events written directly by combo handlers.
+        # If the read side is unavailable, the kernel ignores releases of keys already up.
+        keys = (self.current_profile.capabilities or {}).get(e.EV_KEY, ())
+        if self.controller.device is not None:
+            try:
+                keys = self.controller.device.active_keys()
+            except OSError:
+                logger.debug("Could not read active virtual keys", exc_info=True)
+        self._send_events([(e.EV_KEY, code, 0) for code in keys])
+
+    def _clear_button_actions(self):
         self.active_modifiers.clear()
         self.base_action_active.clear()
         self.combo_used.clear()
-        self.active_button_events.clear()  # Clear last-wins button tracking
-        self.active_combo_events.clear()  # Clear active combo tracking
-        self._cancel_double_click_timers()  # Cancel any pending double-click timers
+        self.active_button_events.clear()
+        self.active_combo_events.clear()
+        self._on_release_pending.clear()
+        self._on_release_combo_pending.clear()
+        self._on_release_modifier_pending.clear()
+        self._cancel_double_click_timers()
 
-    def create_virtual_device(self):
-        """Create the virtual input device (uinput)
+    def reset_connection_state(self):
+        """Release virtual keys and discard physical button state on disconnect."""
+        try:
+            self._reset_input_state()
+        except OSError:
+            logger.warning("Could not release virtual keys on disconnect", exc_info=True)
+        finally:
+            self._suppressed_buttons.clear()
 
-        Should be called after loading profiles and setting capabilities.
-        """
-        logger.info("Creating virtual input device...")
-        self.controller = UInput(
-            self.capabilities,
-            name=self.device_name,
-            vendor=0xC251,
-            product=0x2005
+    def initialize_profiles(self):
+        """Prepare all profile devices before starting window monitoring."""
+        profile = next((p for p in self.profiles if p.name == 'default'), None)
+        if profile is None:
+            profile = self.profiles[0]
+            logger.warning(f"No 'default' profile found, using '{profile.name}' as fallback")
+        else:
+            logger.info(f"Using default profile: {profile}")
+        self._configure_input_devices(self.profiles, profile)
+        self._apply_profile(profile)
+
+    @staticmethod
+    def _capability_key(profile: Profile) -> CapabilityKey:
+        return frozenset(
+            (event_type, frozenset(codes))
+            for event_type, codes in (profile.capabilities or {}).items()
         )
-        logger.info("Virtual input device created")
+
+    def _configure_input_devices(self, profiles: List[Profile], active_profile: Profile):
+        devices: Dict[CapabilityKey, UInput] = {}
+        previous_devices = self._input_devices
+
+        # Keep the old devices usable until all missing devices have been created.
+        try:
+            for profile in profiles:
+                key = self._capability_key(profile)
+                if key in devices:
+                    continue
+                if key in previous_devices:
+                    devices[key] = previous_devices[key]
+                else:
+                    devices[key] = UInput(
+                        {event_type: sorted(codes) for event_type, codes in key},
+                        name=self.device_name,
+                        vendor=0xC251,
+                        product=0x2005,
+                    )
+
+            controller = devices[self._capability_key(active_profile)]
+            self._reset_input_state()
+        except Exception:
+            self._close_unused_input_devices(devices, previous_devices)
+            raise
+
+        self._input_devices = devices
+        self._activate_input_device(controller, active_profile)
+        self._close_unused_input_devices(previous_devices, devices)
+
+    @staticmethod
+    def _close_unused_input_devices(devices, retained):
+        for key, device in devices.items():
+            if key not in retained:
+                try:
+                    device.close()
+                except OSError:
+                    logger.warning("Could not close virtual input device", exc_info=True)
 
     def cleanup(self):
-        """Clean up resources - close virtual device"""
-        if self.controller:
-            self.controller.close()
-            self.controller = None
+        """Close all prepared virtual input devices."""
+        self._close_unused_input_devices(self._input_devices, {})
+        self._input_devices.clear()
+        self.controller = None
 
     @abstractmethod
     async def connect(self) -> bool:

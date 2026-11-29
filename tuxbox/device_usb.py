@@ -167,6 +167,7 @@ class TuxBoxUSB(TuxBoxBase):
             except asyncio.CancelledError:
                 pass
             self._read_task = None
+            self.reset_connection_state()
 
         if self.serial and self.serial.is_open:
             self.serial.close()
@@ -264,7 +265,6 @@ class TuxBoxUSB(TuxBoxBase):
 
             # Device disconnected, should retry
             print("\nTourBox Elite disconnected - waiting for reconnection...")
-            self.clear_modifier_state()
             return True
 
         except Exception as e:
@@ -301,20 +301,6 @@ class TuxBoxUSB(TuxBoxBase):
         self.use_profiles = True
         logger.info(f"Loaded {len(self.profiles)} profiles")
 
-        # Find default profile
-        default_profile = next((p for p in self.profiles if p.name == 'default'), None)
-        if default_profile:
-            self.current_profile = default_profile
-            self.mapping = default_profile.mapping
-            self.capabilities = default_profile.capabilities
-            logger.info(f"Using default profile: {default_profile}")
-        else:
-            # Use first profile as default
-            self.current_profile = self.profiles[0]
-            self.mapping = self.profiles[0].mapping
-            self.capabilities = self.profiles[0].capabilities
-            logger.warning(f"No 'default' profile found, using '{self.profiles[0].name}' as fallback")
-
         # Initialize window monitor
         self.window_monitor = WindowMonitor()
 
@@ -323,8 +309,7 @@ class TuxBoxUSB(TuxBoxBase):
         p = pathlib.Path(self.pidfile)
         p.write_text(pid)
 
-        # Create virtual input device
-        self.create_virtual_device()
+        self.initialize_profiles()
 
         # Start window monitoring if using profiles
         monitor_task = None

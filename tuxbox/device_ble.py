@@ -232,7 +232,7 @@ class TuxBoxBLE(TuxBoxBase):
         if self.disconnected:
             return
         self.disconnected = True
-        self.clear_modifier_state()
+        self.reset_connection_state()
         logger.warning("TourBox Elite disconnected")
         print("\nTourBox Elite disconnected - waiting for reconnection...")
 
@@ -320,8 +320,8 @@ class TuxBoxBLE(TuxBoxBase):
                 logger.error("No TourBox device found")
                 return True  # Retry (will scan again)
 
-            self.device_name = self.device.name or "TourBox"
-            logger.info(f"Connecting to {self.device_name} at {self.device.address}...")
+            device_name = self.device.name or self.device_name
+            logger.info(f"Connecting to {device_name} at {self.device.address}...")
             self.disconnected = False
 
             async with BleakClient(
@@ -341,7 +341,8 @@ class TuxBoxBLE(TuxBoxBase):
 
                 logger.info("TourBox Elite ready! Press buttons to generate input events.")
                 print("TourBox Elite connected and ready!")
-                print(f"Virtual input device: {self.controller.device.path}")
+                dev_path = self.controller.device.path if self.controller.device else "unknown"
+                print(f"Virtual input device: {dev_path}")
 
                 if self.use_profiles:
                     print(f"Profile switching enabled - Current profile: {self.current_profile.name}")
@@ -420,20 +421,6 @@ class TuxBoxBLE(TuxBoxBase):
         self.use_profiles = True
         logger.info(f"Loaded {len(self.profiles)} profiles")
 
-        # Find default profile
-        default_profile = next((p for p in self.profiles if p.name == 'default'), None)
-        if default_profile:
-            self.current_profile = default_profile
-            self.mapping = default_profile.mapping
-            self.capabilities = default_profile.capabilities
-            logger.info(f"Using default profile: {default_profile}")
-        else:
-            # Use first profile as default
-            self.current_profile = self.profiles[0]
-            self.mapping = self.profiles[0].mapping
-            self.capabilities = self.profiles[0].capabilities
-            logger.warning(f"No 'default' profile found, using '{self.profiles[0].name}' as fallback")
-
         # Initialize window monitor
         self.window_monitor = WindowMonitor()
 
@@ -442,8 +429,7 @@ class TuxBoxBLE(TuxBoxBase):
         p = pathlib.Path(self.pidfile)
         p.write_text(pid)
 
-        # Create virtual input device (persists across reconnections)
-        self.create_virtual_device()
+        self.initialize_profiles()
 
         # Start window monitoring if using profiles
         monitor_task = None
